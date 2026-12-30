@@ -1,7 +1,7 @@
 name: update-and-mirror
 on:
-  schedule:
-    - cron: '0 10 * * 0'   # Sundays at 10:00 UTC
+  # Weekly Sunday schedule removed: data freezes at the Dec 31, 2026 snapshot (end of Epoch 1).
+  # Manual runs only.
   workflow_dispatch: {}
 
 permissions:
