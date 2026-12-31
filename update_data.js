@@ -11,10 +11,6 @@ const __dirname = path.dirname(__filename);
 const CONFIG = {
   failIfCardCountMismatch: true,
   failIfDateMismatch: true,
-  filter6529Collections: true,
-  addBackupArtistInfo: true,
-  applyArtistExclusionList: false,
-  artistExclusionList: [""],
   allowMirrorFromAggTxId: true,
   enforceGeneratedAtInMirror: true,
   uploadProvider: "arweave",
@@ -23,17 +19,7 @@ const CONFIG = {
   disableArnsUpdate: true,
 };
 
-const ARTISTS_NAMES_ENDPOINT = "https://api.6529.io/api/memes/artists_names";
-const ARTISTS_BACKUP_DATE = "02_24_2026";
-const ARTISTS_BACKUP_FILENAME = `all_artists_backup_on_${ARTISTS_BACKUP_DATE}.json`;
-const ARTISTS_BACKUP_PATH = path.join(__dirname, ARTISTS_BACKUP_FILENAME);
-const LEGACY_ARTISTS_BACKUP_PATH = path.join(
-  __dirname,
-  "data",
-  ARTISTS_BACKUP_DATE,
-  `artists_raw__${ARTISTS_BACKUP_DATE}.json`
-);
-const exclusionLogCache = new Set();
+const ARTISTS_CSV = path.join(__dirname, "artists.csv"); // one row per card: artist name used, credit on the card, API errors
 
 const ARNS_CONFIG = {
   name: "the-network",
@@ -99,41 +85,6 @@ function readJsonSafe(filePath) {
     }
   } catch {}
   return null;
-}
-
-function extractArtistsArray(payload) {
-  if (Array.isArray(payload?.data)) return payload.data;
-  if (Array.isArray(payload)) return payload;
-  return [];
-}
-
-function ensureArtistsBackupFile() {
-  if (fs.existsSync(ARTISTS_BACKUP_PATH)) return ARTISTS_BACKUP_PATH;
-  if (fs.existsSync(LEGACY_ARTISTS_BACKUP_PATH)) {
-    try {
-      fs.renameSync(LEGACY_ARTISTS_BACKUP_PATH, ARTISTS_BACKUP_PATH);
-      console.log(`Moved artists backup to ${ARTISTS_BACKUP_FILENAME}`);
-      return ARTISTS_BACKUP_PATH;
-    } catch (err) {
-      console.warn(`Failed to move artists backup: ${err?.message || err}`);
-    }
-  }
-  return null;
-}
-
-function loadArtistsBackup() {
-  const backupPath = ensureArtistsBackupFile();
-  if (!backupPath) {
-    console.warn(`Artists backup not found (${ARTISTS_BACKUP_FILENAME}); skipping backup merge.`);
-    return [];
-  }
-  const parsed = readJsonSafe(backupPath);
-  if (!parsed) {
-    console.warn(`Artists backup could not be read (${ARTISTS_BACKUP_FILENAME}); skipping backup merge.`);
-    return [];
-  }
-  const list = extractArtistsArray(parsed);
-  return normalizeArtistsNamesPayload(list);
 }
 
 function writeJsonSafe(filePath, obj) {
@@ -595,233 +546,6 @@ async function downloadProfileData(dirPath) {
   } catch (err) {
     console.error("Error downloading profileData:", err.message);
   }
-}
-
-async function downloadArtistsRaw(dirPath) {
-  console.log("Downloading artists raw data (memes/artists_names)...");
-
-  try {
-    const today = getTodaySuffix();
-    const fileName = `artists_raw__${today}.json`;
-    const filePath = path.join(dirPath, fileName);
-    const reset = String(process.env.RESET_DATA || "").toLowerCase() === "true";
-    if (!reset && fs.existsSync(filePath)) {
-      console.log(`Artists raw already exists for today, skipping`);
-      const existing = readJsonSafe(filePath);
-      const arr = Array.isArray(existing?.data) ? existing.data : [];
-      return arr;
-    }
-
-    const payload = await fetchJson(ARTISTS_NAMES_ENDPOINT);
-    const rawApiPath = path.join(dirPath, `artists_api_raw__${today}.json`);
-    writeJsonSafe(rawApiPath, payload);
-    console.log(`Saved raw API snapshot: artists_api_raw__${today}.json`);
-
-    const rawList = extractArtistsArray(payload);
-    if (!Array.isArray(rawList) || rawList.length === 0) {
-      throw new Error("Artists endpoint returned no records");
-    }
-    let normalized = normalizeArtistsNamesPayload(rawList);
-    if (normalized.length === 0) {
-      throw new Error("Artists endpoint records were empty after normalization");
-    }
-    normalized = filterArtistsByName(normalized, "api");
-
-    // Patch any missing artists/cards by comparing to the larger backup set
-    if (CONFIG.addBackupArtistInfo) {
-      const backupArtistsRaw = loadArtistsBackup();
-      const backupArtists = filterArtistsByName(backupArtistsRaw, "backup");
-      if (backupArtists.length > 0) {
-        const { addedArtists, addedMemes } = mergeArtistsWithBackup(normalized, backupArtists);
-        if (addedArtists || addedMemes) {
-          console.log(
-            `Filled ${addedMemes} missing meme(s) across ${addedArtists} missing artist(s) using ${ARTISTS_BACKUP_FILENAME}`
-          );
-        } else {
-          console.log(`No missing memes found versus ${ARTISTS_BACKUP_FILENAME}`);
-        }
-      }
-    } else {
-      console.log("Backup artist merge skipped (CONFIG.addBackupArtistInfo=false).");
-    }
-
-    const toSave = { count: normalized.length, data: normalized };
-    fs.writeFileSync(filePath, JSON.stringify(toSave, null, 2), "utf8");
-    console.log(`Saved ${fileName} with ${normalized.length} artists`);
-
-    return normalized;
-  } catch (err) {
-    console.error("Error downloading artists data:", err.message);
-    return [];
-  }
-}
-
-function normalizeArtistsNamesPayload(rawList) {
-  if (!Array.isArray(rawList)) return [];
-  const results = [];
-  for (const entry of rawList) {
-    const rawName = typeof entry?.name === "string" ? entry.name : entry?.name != null ? String(entry.name) : "";
-    const name = rawName.trim();
-    const rawCards = Array.isArray(entry?.cards)
-      ? entry.cards
-      : Array.isArray(entry?.memes)
-        ? entry.memes
-        : [];
-    const idObjects = Array.isArray(rawCards)
-      ? rawCards
-          .map((cardId) => (cardId && typeof cardId === "object" ? cardId.id : cardId))
-          .map((cardId) => Number(cardId))
-          .filter((cardId) => Number.isFinite(cardId))
-          .map((cardId) => ({ id: cardId }))
-      : [];
-    if (!name && idObjects.length === 0) continue;
-    results.push({ name, memes: idObjects });
-  }
-  return results;
-}
-
-function filterArtistsByName(artists, sourceLabel = "") {
-  if (!CONFIG.applyArtistExclusionList) return artists;
-  const list = Array.isArray(CONFIG.artistExclusionList) ? CONFIG.artistExclusionList : [];
-  if (list.length === 0) return artists;
-  const blocked = new Set(list.map((n) => String(n).trim()).filter(Boolean));
-  if (blocked.size === 0) return artists;
-  return artists.filter((artist) => {
-    const name = artist?.name != null ? String(artist.name).trim() : "";
-    if (!name || !blocked.has(name)) return Boolean(name);
-    const ids = Array.isArray(artist?.memes)
-      ? artist.memes
-          .map((m) => m?.id)
-          .filter((id) => Number.isFinite(Number(id)))
-          .sort((a, b) => Number(a) - Number(b))
-      : [];
-    const idsText = ids.length > 0 ? ` cards: ${ids.join(", ")}` : " (no cards)";
-    const sourceText = sourceLabel ? ` [${sourceLabel}]` : "";
-    const cacheKey = `${name}|${idsText}`;
-    if (!exclusionLogCache.has(cacheKey)) {
-      exclusionLogCache.add(cacheKey);
-      console.log(`Excluded artist "${name}" from list${sourceText};${idsText}`);
-    }
-    return false;
-  });
-}
-
-function mergeArtistsWithBackup(targetArtists, backupArtists) {
-  const nameToIndex = new Map();
-  targetArtists.forEach((a, idx) => {
-    const n = a?.name != null ? String(a.name).trim() : "";
-    if (n) nameToIndex.set(n, idx);
-  });
-
-  let addedArtists = 0;
-  let addedMemes = 0;
-
-  for (const backup of backupArtists) {
-    const name = backup?.name != null ? String(backup.name).trim() : "";
-    if (!name) continue;
-    const backupMemes = Array.isArray(backup?.memes) ? backup.memes : [];
-
-    const existingIdx = nameToIndex.get(name);
-    if (existingIdx == null) {
-      if (backupMemes.length === 0) continue;
-      console.log(
-        `Missing artist "${name}" found in backup; adding cards: ${backupMemes
-          .map((m) => m?.id)
-          .filter((id) => Number.isFinite(Number(id)))
-          .join(", ")}`
-      );
-      targetArtists.push({ name, memes: backupMemes });
-      nameToIndex.set(name, targetArtists.length - 1);
-      addedArtists += 1;
-      addedMemes += backupMemes.length;
-      continue;
-    }
-
-    const existingMemes = Array.isArray(targetArtists[existingIdx]?.memes)
-      ? targetArtists[existingIdx].memes
-      : [];
-    const existingIds = new Set(
-      existingMemes.map((m) => m?.id).filter((id) => Number.isFinite(Number(id)))
-    );
-    const missingIds = [];
-    for (const m of backupMemes) {
-      const id = Number(m?.id);
-      if (!Number.isFinite(id)) continue;
-      if (!existingIds.has(id)) {
-        existingMemes.push({ id });
-        existingIds.add(id);
-        missingIds.push(id);
-        addedMemes += 1;
-      }
-    }
-    targetArtists[existingIdx].memes = existingMemes;
-    if (missingIds.length > 0) {
-      console.log(
-        `Missing cards for "${name}": ${missingIds.sort((a, b) => a - b).join(", ")}`
-      );
-    }
-  }
-
-  return { addedArtists, addedMemes };
-}
-
-// --- Process artists into cards_to_artists.csv ---
-function processArtistsToCsv(artistsInput, dirPath) {
-  console.log("Processing artists into cards_to_artists CSV...");
-
-  const artists = Array.isArray(artistsInput) ? artistsInput : [];
-  const tokenIdToArtists = new Map();
-
-  const today = getTodaySuffix();
-  const csvName = `cards_to_artists__${today}.csv`;
-  const csvPath = path.join(dirPath, csvName);
-  const reset = String(process.env.RESET_DATA || "").toLowerCase() === "true";
-  if (!reset && fs.existsSync(csvPath)) {
-    console.log(`Cards-to-artists CSV already exists for today, skipping: ${csvName}`);
-    return;
-  }
-
-  for (const artist of artists) {
-    const rawName = artist?.name ?? artist?.display_name ?? artist?.artist ?? "";
-    const artistName = typeof rawName === "string" ? rawName : String(rawName ?? "");
-    const normalizedArtistName = artistName.trim();
-    if (!normalizedArtistName) continue;
-    if (CONFIG.filter6529Collections && normalizedArtistName === "6529 Collections") {
-      continue;
-    }
-    // Extract meme card IDs from the 'memes' array (objects with { id })
-    const memeIds = Array.isArray(artist?.memes)
-      ? artist.memes
-          .map((m) => (m && typeof m === "object" ? m.id : m))
-          .filter((id) => Number.isFinite(id))
-      : [];
-
-    for (const cardId of memeIds) {
-      const tokenId = String(cardId);
-      if (!tokenIdToArtists.has(tokenId)) tokenIdToArtists.set(tokenId, []);
-      const list = tokenIdToArtists.get(tokenId);
-      if (!list.includes(normalizedArtistName)) list.push(normalizedArtistName);
-    }
-  }
-
-  const rows = [];
-  rows.push("tokenId,artist,artist_count");
-
-  const sortedEntries = Array.from(tokenIdToArtists.entries()).sort(
-    (a, b) => Number(a[0]) - Number(b[0])
-  );
-
-  for (const [tokenId, names] of sortedEntries) {
-    if (!names.length) continue;
-    const escapedNames = names.map((n) => (n.includes(",") ? `"${n}"` : n));
-    const artistsField = `"${escapedNames.join(",")}"`;
-    const count = names.length;
-    rows.push(`${tokenId},${artistsField},${count}`);
-  }
-
-  const csvContent = rows.join("\n");
-  fs.writeFileSync(csvPath, csvContent, "utf8");
-  console.log(`Saved ${csvName} (${csvContent.length} bytes)`);
 }
 
 // ===== Compact Aggregator (collectors_artists_agg.json) =====
@@ -1342,8 +1066,7 @@ async function updateArnsTargetIfConfigured(manifestTxId) {
 
     // Ensure local artifacts
     await downloadProfileData(dirPath);
-    const artists = await downloadArtistsRaw(dirPath);
-    processArtistsToCsv(artists, dirPath);
+    fs.copyFileSync(ARTISTS_CSV, path.join(dirPath, `cards_to_artists__${today}.csv`));
 
     // Fetch latest snapshot meta and download collectors_cards.csv for local processing
     const snapshotMeta = await downloadAndValidateSnapshot();
